@@ -679,8 +679,39 @@
         }
       }
 
+      function playClickBeep() {
+        const ctx = ensureAudioCtx();
+        if (ctx) {
+          try {
+            const now = ctx.currentTime + 0.005;
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.setValueAtTime(1400, now);
+            gain.gain.setValueAtTime(0.001, now);
+            gain.gain.linearRampToValueAtTime(0.7, now + 0.005);
+            gain.gain.setValueAtTime(0.7, now + 0.055);
+            gain.gain.linearRampToValueAtTime(0.001, now + 0.08);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now);
+            osc.stop(now + 0.09);
+            return;
+          } catch (e) {}
+        }
+        try {
+          el.audioBeep.muted = false;
+          el.audioBeep.volume = 1.0;
+          el.audioBeep.pause();
+          el.audioBeep.currentTime = 0;
+          const p = el.audioBeep.play();
+          if (p && p.catch) p.catch(() => {});
+        } catch (e) {}
+      }
+
       function startPreset(sec) {
         unlockAudio();
+        playClickBeep();
         sets = Math.min(999, sets + 1);
         duration = sec;
         remaining = sec;
