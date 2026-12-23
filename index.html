@@ -391,8 +391,17 @@
       let swTickId = null;
       let done = false;
       let audioUnlocked = false;
+      let audioCtx = null;
+      let beep321Buffer = null;
+      let finishBuffer = null;
       let tickId = null;
       let wakeLock = null;
+
+      try {
+        if (navigator.audioSession) {
+          navigator.audioSession.type = "playback";
+        }
+      } catch (e) {}
 
       if (running && endAt > 0) {
         const diff = (endAt - Date.now()) / 1000;
@@ -453,62 +462,140 @@
         }
       }
 
-      function unlockAudio() {
-        if (audioUnlocked) return;
-        audioUnlocked = true;
-        [el.audioBeep321, el.audioFinish, el.audioBeep].forEach(a => {
-          try {
-            a.muted = true;
-            const p = a.play();
-            if (p && p.then) {
-              p.then(() => {
-                a.pause();
-                a.currentTime = 0;
-                a.muted = false;
-              }).catch(() => {
-                a.muted = false;
-              });
-            } else {
-              a.pause();
-              a.currentTime = 0;
-              a.muted = false;
-            }
-          } catch (e) {
-            a.muted = false;
+      function ensureAudioCtx() {
+        try {
+          if (navigator.audioSession) {
+            navigator.audioSession.type = "playback";
           }
-        });
+        } catch (e) {}
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return null;
+        if (!audioCtx) {
+          audioCtx = new Ctx();
+        }
+        if (audioCtx.state === "suspended") {
+          try { audioCtx.resume(); } catch (e) {}
+        }
+        return audioCtx;
       }
 
-      function playFallbackBeep(freq, dur) {
-        const Ctx = window.AudioContext || window.webkitAudioContext;
-        if (!Ctx) return;
+      function decodeMp3El(audioEl, cb) {
+        const ctx = ensureAudioCtx();
+        if (!ctx || !audioEl || !audioEl.src) return;
         try {
-          const ctx = new Ctx();
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = "sine";
-          osc.frequency.setValueAtTime(freq, ctx.currentTime);
-          gain.gain.setValueAtTime(0.4, ctx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + dur);
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start();
-          osc.stop(ctx.currentTime + dur);
-          setTimeout(() => { try { ctx.close(); } catch (e) {} }, (dur + 0.1) * 1000);
+          fetch(audioEl.src)
+            .then(r => r.arrayBuffer())
+            .then(buf => ctx.decodeAudioData(buf))
+            .then(decoded => cb(decoded))
+            .catch(() => {});
         } catch (e) {}
       }
 
-      function playAudio(audioEl, fallbackFreq, fallbackDur) {
+      function unlockAudio() {
+        const ctx = ensureAudioCtx();
+        if (ctx) {
+          try {
+            // Play 1-sample silent buffer inside user gesture to permanently unlock iOS AudioContext
+            const s = ctx.createBuffer(1, 1, ctx.sampleRate);
+            const src = ctx.createBufferSource();
+            src.buffer = s;
+            src.connect(ctx.destination);
+            src.start(0);
+          } catch (e) {}
+          if (!beep321Buffer) decodeMp3El(el.audioBeep321, b => { beep321Buffer = b; });
+          if (!finishBuffer) decodeMp3El(el.audioFinish, b => { finishBuffer = b; });
+        }
+        if (!audioUnlocked) {
+          audioUnlocked = true;
+          [el.audioBeep321, el.audioFinish, el.audioBeep].forEach(a => {
+            try {
+              a.muted = false;
+              a.volume = 0;
+              const p = a.play();
+              if (p && p.then) {
+                p.then(() => {
+                  a.pause();
+                  a.currentTime = 0;
+                  a.volume = 1.0;
+                }).catch(() => {
+                  a.volume = 1.0;
+                });
+              } else {
+                a.pause();
+                a.currentTime = 0;
+                a.volume = 1.0;
+              }
+            } catch (e) {
+              a.volume = 1.0;
+            }
+          });
+        }
+      }
+
+      function playSynthSequence(kind) {
+        const ctx = ensureAudioCtx();
+        if (!ctx) return false;
         try {
+          const now = ctx.currentTime + 0.02;
+          const seq = kind === "321"
+            ? [
+                [0.0, 0.35],
+                [1.0, 0.35],
+                [2.0, 0.35],
+                [3.0, 1.0]
+              ]
+            : [[0.0, 1.0]];
+          seq.forEach(([start, dur]) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = "sine";
+            osc.frequency.setValueAtTime(1400, now + start);
+            gain.gain.setValueAtTime(0.001, now + start);
+            gain.gain.linearRampToValueAtTime(0.85, now + start + 0.01);
+            gain.gain.setValueAtTime(0.85, now + start + dur - 0.015);
+            gain.gain.linearRampToValueAtTime(0.001, now + start + dur);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start(now + start);
+            osc.stop(now + start + dur + 0.01);
+          });
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+
+      function playAudio(audioEl, fallbackFreq, fallbackDur) {
+        const is321 = (audioEl === el.audioBeep321);
+        const ctx = ensureAudioCtx();
+        const buf = is321 ? beep321Buffer : finishBuffer;
+        // 1) Primary: unlocked Web Audio API (most reliable on iOS Safari inside setInterval)
+        if (ctx && ctx.state === "running") {
+          if (buf) {
+            try {
+              const src = ctx.createBufferSource();
+              src.buffer = buf;
+              src.connect(ctx.destination);
+              src.start(0);
+              return;
+            } catch (e) {}
+          }
+          if (playSynthSequence(is321 ? "321" : "finish")) {
+            return;
+          }
+        }
+        // 2) Secondary: HTML5 <audio> element
+        try {
+          audioEl.muted = false;
+          audioEl.volume = 1.0;
           audioEl.pause();
           audioEl.currentTime = 0;
-          audioEl.volume = 1.0;
           const p = audioEl.play();
           if (p && p.catch) {
-            p.catch(() => playFallbackBeep(fallbackFreq, fallbackDur));
+            p.catch(() => playSynthSequence(is321 ? "321" : "finish"));
           }
         } catch (e) {
-          playFallbackBeep(fallbackFreq, fallbackDur);
+          playSynthSequence(is321 ? "321" : "finish");
         }
       }
 
